@@ -14,6 +14,8 @@ public sealed record DiscoveredPeer(Guid DeviceId, string DisplayName, PeerPlatf
 
 public static class MdnsCodec
 {
+    private static readonly string ServiceTypeNoTrailingDot = ProtocolConstants.MdnsServiceType.TrimEnd('.');
+
     public static byte[] EncodePtrQuery(string serviceType = ProtocolConstants.MdnsServiceType)
     {
         using var ms = new MemoryStream();
@@ -74,17 +76,18 @@ public static class MdnsCodec
         for (int i = 0; i < totalRrs; i++)
         {
             if (!TryReadName(pkt, ref off, out string rrName) || off + 10 > pkt.Length) return null;
+            string rrNorm = rrName.TrimEnd('.');
             ushort type = BinaryPrimitives.ReadUInt16BigEndian(pkt.Slice(off, 2));
             ushort rdLen = BinaryPrimitives.ReadUInt16BigEndian(pkt.Slice(off + 8, 2));
             off += 10;
             if (off + rdLen > pkt.Length) return null;
             ReadOnlySpan<byte> rd = pkt.Slice(off, rdLen);
 
-            if (type == 0x0021 && rdLen >= 6 && rrName.EndsWith(ProtocolConstants.MdnsServiceType, StringComparison.OrdinalIgnoreCase))
+            if (type == 0x0021 && rdLen >= 6 && rrNorm.EndsWith(ServiceTypeNoTrailingDot, StringComparison.OrdinalIgnoreCase))
             {
                 port = BinaryPrimitives.ReadUInt16BigEndian(rd.Slice(4, 2));
             }
-            else if (type == 0x0010 && rrName.EndsWith(ProtocolConstants.MdnsServiceType, StringComparison.OrdinalIgnoreCase))
+            else if (type == 0x0010 && rrNorm.EndsWith(ServiceTypeNoTrailingDot, StringComparison.OrdinalIgnoreCase))
             {
                 int p = 0;
                 while (p < rd.Length)

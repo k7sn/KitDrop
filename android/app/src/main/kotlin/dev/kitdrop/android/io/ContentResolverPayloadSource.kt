@@ -82,6 +82,9 @@ class ContentResolverPayloadSource(
             "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
         )
 
+        fun sanitizeLeafName(rawName: String?, fallback: String): String =
+            normalizeSafeFileName(rawName, fallback)
+
         fun normalizeSafeFileName(rawName: String?, fallback: String): String {
             val leaf = rawName?.trim()?.replace('\\', '/')?.substringAfterLast('/') ?: ""
             val stripped = buildString(leaf.length) {

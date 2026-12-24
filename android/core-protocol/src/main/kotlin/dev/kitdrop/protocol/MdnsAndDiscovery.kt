@@ -16,6 +16,8 @@ data class MdnsAnnouncement(
 )
 
 object MdnsCodec {
+    private val SERVICE_TYPE_NO_DOT = ProtocolConstants.MDNS_SERVICE_TYPE.trimEnd('.')
+
     fun encodeServiceAnnouncement(a: MdnsAnnouncement, ttlSeconds: Long = 120): ByteArray {
         val shortId = a.deviceId.toString().replace("-", "").take(8)
         val label = a.displayName.map { if (it.isLetterOrDigit() || it == '-') it else '-' }.joinToString("").trim('-').ifEmpty { "kitdrop" }
@@ -55,7 +57,7 @@ object MdnsCodec {
 
         repeat(rrCount) {
             val namePair = readName(packet, offset) ?: return null
-            val rrName = namePair.first
+            val rrNorm = namePair.first.trimEnd('.')
             offset = namePair.second
             if (offset + 10 > packet.size) return null
             val rrType = ((packet[offset].toInt() and 0xFF) shl 8) or (packet[offset + 1].toInt() and 0xFF)
@@ -63,9 +65,9 @@ object MdnsCodec {
             offset += 10
             if (offset + rdLen > packet.size) return null
 
-            if (rrType == 0x0021 && rdLen >= 6 && rrName.endsWith(ProtocolConstants.MDNS_SERVICE_TYPE, true)) {
+            if (rrType == 0x0021 && rdLen >= 6 && rrNorm.endsWith(SERVICE_TYPE_NO_DOT, true)) {
                 port = ((packet[offset + 4].toInt() and 0xFF) shl 8) or (packet[offset + 5].toInt() and 0xFF)
-            } else if (rrType == 0x0010 && rrName.endsWith(ProtocolConstants.MDNS_SERVICE_TYPE, true)) {
+            } else if (rrType == 0x0010 && rrNorm.endsWith(SERVICE_TYPE_NO_DOT, true)) {
                 var p = offset
                 val end = offset + rdLen
                 while (p < end) {
