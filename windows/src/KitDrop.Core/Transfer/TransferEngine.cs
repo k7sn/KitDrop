@@ -20,9 +20,8 @@ public sealed class ThroughputMeter
     private readonly TimeProvider _tp;
     private readonly TimeSpan _window;
     private readonly Queue<(long Ticks, long Delta)> _samples = new();
-    private readonly long _startTicks;
+    private long _windowStartTicks;
     private long _windowBytes;
-    private long _wireBytes;
 
     public long TotalBytes { get; }
     public long CompletedBytes { get; private set; }
@@ -33,7 +32,7 @@ public sealed class ThroughputMeter
         CompletedBytes = initialCompleted;
         _tp = timeProvider ?? TimeProvider.System;
         _window = window ?? TimeSpan.FromSeconds(3);
-        _startTicks = _tp.GetTimestamp();
+        _windowStartTicks = _tp.GetTimestamp();
     }
 
     public void RecordBytes(long delta)
@@ -41,7 +40,6 @@ public sealed class ThroughputMeter
         if (delta <= 0) return;
         long now = _tp.GetTimestamp();
         CompletedBytes = Math.Min(TotalBytes, CompletedBytes + delta);
-        _wireBytes += delta;
         _samples.Enqueue((now, delta));
         _windowBytes += delta;
         Prune(now);
@@ -51,13 +49,9 @@ public sealed class ThroughputMeter
     {
         long now = _tp.GetTimestamp();
         Prune(now);
-        if (_samples.Count > 0)
-        {
-            double winSec = _tp.GetElapsedTime(_samples.Peek().Ticks, now).TotalSeconds;
-            if (winSec >= 0.05) return _windowBytes / winSec;
-        }
-        double totalSec = _tp.GetElapsedTime(_startTicks, now).TotalSeconds;
-        return totalSec > 0.001 ? _wireBytes / totalSec : 0.0;
+        if (_windowBytes <= 0) return 0.0;
+        double elapsedSec = _tp.GetElapsedTime(_windowStartTicks, now).TotalSeconds;
+        return elapsedSec >= 0.001 ? _windowBytes / elapsedSec : 0.0;
     }
 
     public TimeSpan? GetEstimatedRemaining()
@@ -78,7 +72,9 @@ public sealed class ThroughputMeter
     {
         while (_samples.Count > 0 && _tp.GetElapsedTime(_samples.Peek().Ticks, now) > _window)
         {
-            _windowBytes -= _samples.Dequeue().Delta;
+            (long oldTicks, long oldDelta) = _samples.Dequeue();
+            _windowBytes -= oldDelta;
+            _windowStartTicks = oldTicks;
         }
     }
 }

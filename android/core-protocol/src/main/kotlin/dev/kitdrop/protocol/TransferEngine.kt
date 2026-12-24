@@ -70,9 +70,8 @@ class ThroughputMeter(
     private val nanoClock: () -> Long = { System.nanoTime() },
 ) {
     private val samples = ArrayDeque<Pair<Long, Long>>()
-    private val startNs = nanoClock()
+    private var windowStartNs = nanoClock()
     private var windowBytes = 0L
-    private var wireBytes = 0L
     var completedBytes: Long = initialCompleted
         private set
 
@@ -80,7 +79,6 @@ class ThroughputMeter(
         if (delta <= 0L) return
         val now = nanoClock()
         completedBytes = minOf(totalBytes, completedBytes + delta)
-        wireBytes += delta
         samples.addLast(now to delta)
         windowBytes += delta
         prune(now)
@@ -89,12 +87,9 @@ class ThroughputMeter(
     fun bytesPerSecond(): Double {
         val now = nanoClock()
         prune(now)
-        if (samples.isNotEmpty()) {
-            val elapsedSec = (now - samples.first().first) / 1_000_000_000.0
-            if (elapsedSec >= 0.05) return windowBytes / elapsedSec
-        }
-        val totalSec = (now - startNs) / 1_000_000_000.0
-        return if (totalSec > 0.001) wireBytes / totalSec else 0.0
+        if (windowBytes <= 0L) return 0.0
+        val elapsedSec = (now - windowStartNs) / 1_000_000_000.0
+        return if (elapsedSec >= 0.001) windowBytes / elapsedSec else 0.0
     }
 
     fun estimatedRemainingSeconds(): Long? {
@@ -111,7 +106,9 @@ class ThroughputMeter(
 
     private fun prune(now: Long) {
         while (samples.isNotEmpty() && (now - samples.first().first) > windowNs) {
-            windowBytes -= samples.removeFirst().second
+            val (oldTicks, oldDelta) = samples.removeFirst()
+            windowBytes -= oldDelta
+            windowStartNs = oldTicks
         }
     }
 }
