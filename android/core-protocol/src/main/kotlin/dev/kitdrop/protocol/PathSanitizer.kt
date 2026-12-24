@@ -20,11 +20,7 @@ object PathSanitizer {
         require(normalized.toByteArray(Charsets.UTF_8).size <= 1024) {
             "Relative path exceeds 1024 UTF-8 bytes."
         }
-        require(
-            !normalized.contains('\\') &&
-                !normalized.contains(':') &&
-                !normalized.startsWith("/"),
-        ) {
+        require(!normalized.contains('\\') && !normalized.contains(':') && !normalized.startsWith("/")) {
             "Relative path contains disallowed separators or drive prefix."
         }
 
@@ -32,6 +28,9 @@ object PathSanitizer {
         for (segment in segments) {
             require(segment.isNotEmpty() && segment != "." && segment != "..") {
                 "Relative path contains invalid segment."
+            }
+            require(segment.length <= 255) {
+                "Path segment exceeds 255 characters."
             }
             require(!segment.endsWith('.') && !segment.endsWith(' ')) {
                 "Path segment must not end with dot or space."
@@ -46,10 +45,7 @@ object PathSanitizer {
         }
 
         val lower = normalized.lowercase()
-        require(
-            !lower.endsWith(ProtocolConstants.PART_SUFFIX) &&
-                !lower.endsWith(".kdmeta"),
-        ) {
+        require(!lower.endsWith(ProtocolConstants.PART_SUFFIX) && !lower.endsWith(".kdmeta")) {
             "Relative path must not end with staging or metadata suffix."
         }
 

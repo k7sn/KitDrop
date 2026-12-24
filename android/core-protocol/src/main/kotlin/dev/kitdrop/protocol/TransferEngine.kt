@@ -2,17 +2,21 @@ package dev.kitdrop.protocol
 
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.ServerSocket
-import java.net.Socket
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Properties
 import java.util.UUID
-import javax.net.ssl.SSLServerSocket
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLSocket
 
 interface PayloadSource {
@@ -281,6 +285,8 @@ data class TransferSummary(
 class TransferEngine(
     private val identity: DeviceIdentity,
     private val trustStore: TrustStore,
+    private val socketTimeoutMs: Int = 30_000,
+    private val availableBytesProvider: (File) -> Long = { dir -> dir.usableSpace },
 ) {
     fun acceptSingleSession(
         receiveDir: File,
@@ -293,10 +299,13 @@ class TransferEngine(
         var observedFp: ByteArray? = null
         val ctx = identity.createMutualTls13Context { _, fp -> observedFp = fp }
         val rawClient = serverSocket.accept()
+        rawClient.tcpNoDelay = true
+        rawClient.soTimeout = socketTimeoutMs
         val ssl = (ctx.socketFactory.createSocket(rawClient, rawClient.inetAddress.hostAddress, rawClient.port, true) as SSLSocket).apply {
             useClientMode = false
             needClientAuth = true
             enabledProtocols = arrayOf("TLSv1.3")
+            soTimeout = socketTimeoutMs
             startHandshake()
         }
         ssl.use { sock ->
@@ -355,6 +364,15 @@ class TransferEngine(
                     accepts.add(AcceptFileEntry(f.fileId, resumeOff, prefixSha))
                     skipped += resumeOff
                 }
+
+                receiveDir.mkdirs()
+                val netAdditional = maxOf(0L, offer.totalBytes - skipped)
+                val freeBytes = availableBytesProvider(receiveDir)
+                if (freeBytes < netAdditional + 64L * 1024L * 1024L) {
+                    FrameStreamIo.writeFrame(output, FrameType.DECLINE, WirePayloadCodec.encodeDecline(DeclinePayload(offer.transferId, 0x0021)))
+                    throw IOException("Insufficient disk space on receiver.")
+                }
+
                 FrameStreamIo.writeFrame(output, FrameType.ACCEPT, WirePayloadCodec.encodeAccept(AcceptPayload(offer.transferId, accepts)))
                 val meter = ThroughputMeter(offer.totalBytes, skipped)
                 val txHex = offer.transferId.toHexLower()
@@ -370,7 +388,13 @@ class TransferEngine(
                             if ((f.header.flags.toInt() and ProtocolConstants.FLAG_TRUNCATE_PART.toInt()) != 0 && c.offset == 0L) {
                                 mgr.truncateToZero()
                             }
-                            val ok = mgr.verifyAndWriteChunk(c.offset, c.data, c.chunkSha256)
+                            val ok = try {
+                                mgr.verifyAndWriteChunk(c.offset, c.data, c.chunkSha256)
+                            } catch (ioEx: IOException) {
+                                FrameStreamIo.writeFrame(output, FrameType.CHUNK_ACK, WirePayloadCodec.encodeChunkAck(
+                                    ChunkAckPayload(offer.transferId, c.fileId, mgr.expectedOffset, ChunkAckStatus.IO_ERROR)))
+                                throw ioEx
+                            }
                             FrameStreamIo.writeFrame(output, FrameType.CHUNK_ACK, WirePayloadCodec.encodeChunkAck(
                                 ChunkAckPayload(offer.transferId, c.fileId, mgr.expectedOffset, if (ok) ChunkAckStatus.OK else ChunkAckStatus.CHUNK_HASH_MISMATCH)))
                             if (!ok) {
@@ -389,6 +413,9 @@ class TransferEngine(
                             if (dest == null) error("Final SHA-256 verification failed for ${entry.relativePath}")
                             outputs.add(dest)
                             done++
+                        }
+                        FrameType.PING -> {
+                            FrameStreamIo.writeFrame(output, FrameType.PONG, f.payload)
                         }
                         else -> error("Unexpected frame: ${f.header.frameType}")
                     }
@@ -412,6 +439,8 @@ class TransferEngine(
         var observedFp: ByteArray? = null
         val ctx = identity.createMutualTls13Context { _, fp -> observedFp = fp }
         val sock = (ctx.socketFactory.createSocket(host, port) as SSLSocket).apply {
+            tcpNoDelay = true
+            soTimeout = socketTimeoutMs
             enabledProtocols = arrayOf("TLSv1.3")
             startHandshake()
         }
@@ -484,46 +513,93 @@ class TransferEngine(
             val meter = ThroughputMeter(totalBytes, skipped)
             val txHex = tid.toHexLower()
             val buf = ByteArray(ProtocolConstants.MAX_CHUNK_SIZE)
-            for (a in accept.files) {
-                val (src, oe) = sourceMap.getValue(a.fileId)
-                var (off, truncFirst) = plan.getValue(a.fileId)
-                if (oe.sizeBytes > 0L) {
-                    src.openStream().use { stream ->
-                        var remSkip = off
-                        while (remSkip > 0L) {
-                            val sBytes = stream.skip(remSkip)
-                            if (sBytes <= 0L) {
-                                if (stream.read() < 0) error("Unexpected EOF skipping")
-                                remSkip--
-                            } else {
-                                remSkip -= sBytes
+            val ackExecutor = Executors.newSingleThreadExecutor()
+
+            try {
+                for (a in accept.files) {
+                    val (src, oe) = sourceMap.getValue(a.fileId)
+                    var (off, truncFirst) = plan.getValue(a.fileId)
+                    if (oe.sizeBytes > off) {
+                        val remBytes = oe.sizeBytes - off
+                        val expectedChunks = (remBytes + ProtocolConstants.MAX_CHUNK_SIZE - 1L) / ProtocolConstants.MAX_CHUNK_SIZE
+                        val window = Semaphore(ProtocolConstants.IN_FLIGHT_CHUNK_WINDOW)
+                        val chunkSizes = ConcurrentLinkedQueue<Int>()
+                        val aborted = AtomicBoolean(false)
+                        val ackError = AtomicReference<Throwable?>(null)
+
+                        val ackFuture = ackExecutor.submit {
+                            try {
+                                var acked = 0L
+                                while (acked < expectedChunks && !aborted.get()) {
+                                    val frame = FrameStreamIo.readFrame(input)
+                                    if (frame.header.frameType == FrameType.PING) continue
+                                    if (frame.header.frameType != FrameType.CHUNK_ACK) {
+                                        error("Expected CHUNK_ACK, got ${frame.header.frameType}")
+                                    }
+                                    val ackChunk = WirePayloadCodec.decodeChunkAck(frame.payload)
+                                    if (ackChunk.status != ChunkAckStatus.OK) error("Receiver rejected chunk.")
+                                    chunkSizes.poll()?.let { sz ->
+                                        meter.recordBytes(sz.toLong())
+                                        onProgress(meter.snapshot(txHex, oe.relativePath))
+                                    }
+                                    window.release()
+                                    acked++
+                                }
+                            } catch (t: Throwable) {
+                                ackError.compareAndSet(null, t)
+                                aborted.set(true)
+                                window.release(ProtocolConstants.IN_FLIGHT_CHUNK_WINDOW)
                             }
                         }
-                        while (off < oe.sizeBytes) {
-                            val maxRead = minOf(buf.size.toLong(), oe.sizeBytes - off).toInt()
-                            var read = 0
-                            while (read < maxRead) {
-                                val r = stream.read(buf, read, maxRead - read)
-                                if (r <= 0) break
-                                read += r
+
+                        try {
+                            src.openStream().use { stream ->
+                                var remSkip = off
+                                while (remSkip > 0L) {
+                                    val sBytes = stream.skip(remSkip)
+                                    if (sBytes <= 0L) {
+                                        if (stream.read() < 0) error("Unexpected EOF skipping")
+                                        remSkip--
+                                    } else {
+                                        remSkip -= sBytes
+                                    }
+                                }
+                                while (off < oe.sizeBytes && !aborted.get()) {
+                                    val maxRead = minOf(buf.size.toLong(), oe.sizeBytes - off).toInt()
+                                    var read = 0
+                                    while (read < maxRead) {
+                                        val r = stream.read(buf, read, maxRead - read)
+                                        if (r <= 0) break
+                                        read += r
+                                    }
+                                    if (read == 0) break
+                                    window.acquire()
+                                    if (aborted.get()) break
+                                    val chunk = buf.copyOf(read)
+                                    val chunkSha = MessageDigest.getInstance("SHA-256").digest(chunk)
+                                    val flags = if (truncFirst && off == 0L) ProtocolConstants.FLAG_TRUNCATE_PART else ProtocolConstants.FLAG_NONE
+                                    chunkSizes.add(read)
+                                    FrameStreamIo.writeFrame(output, FrameType.CHUNK_DATA, WirePayloadCodec.encodeChunkData(ChunkDataPayload(tid, a.fileId, off, chunkSha, chunk)), flags)
+                                    off += read
+                                    truncFirst = false
+                                }
                             }
-                            if (read == 0) break
-                            val chunk = buf.copyOf(read)
-                            val chunkSha = MessageDigest.getInstance("SHA-256").digest(chunk)
-                            val flags = if (truncFirst && off == 0L) ProtocolConstants.FLAG_TRUNCATE_PART else ProtocolConstants.FLAG_NONE
-                            FrameStreamIo.writeFrame(output, FrameType.CHUNK_DATA, WirePayloadCodec.encodeChunkData(ChunkDataPayload(tid, a.fileId, off, chunkSha, chunk)), flags)
-                            val ackChunk = WirePayloadCodec.decodeChunkAck(FrameStreamIo.readFrame(input).payload)
-                            if (ackChunk.status != ChunkAckStatus.OK) error("Receiver rejected chunk.")
-                            off += read
-                            truncFirst = false
-                            meter.recordBytes(read.toLong())
-                            onProgress(meter.snapshot(txHex, oe.relativePath))
+                        } catch (t: Throwable) {
+                            aborted.set(true)
+                            runCatching { s.close() }
+                            ackFuture.get()
+                            throw t
                         }
+
+                        ackFuture.get()
+                        ackError.get()?.let { throw it }
                     }
+                    FrameStreamIo.writeFrame(output, FrameType.FILE_COMPLETE, WirePayloadCodec.encodeFileComplete(FileCompletePayload(tid, a.fileId, oe.sizeBytes, oe.fileSha256)))
+                    val fv = WirePayloadCodec.decodeFileVerified(FrameStreamIo.readFrame(input).payload)
+                    if (fv.status != FileVerifyStatus.VERIFIED_OK) error("Receiver verification failed for ${oe.relativePath}")
                 }
-                FrameStreamIo.writeFrame(output, FrameType.FILE_COMPLETE, WirePayloadCodec.encodeFileComplete(FileCompletePayload(tid, a.fileId, oe.sizeBytes, oe.fileSha256)))
-                val fv = WirePayloadCodec.decodeFileVerified(FrameStreamIo.readFrame(input).payload)
-                if (fv.status != FileVerifyStatus.VERIFIED_OK) error("Receiver verification failed for ${oe.relativePath}")
+            } finally {
+                ackExecutor.shutdownNow()
             }
 
             val done = WirePayloadCodec.decodeTransferComplete(FrameStreamIo.readFrame(input).payload)

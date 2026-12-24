@@ -7,6 +7,8 @@ namespace KitDrop.Core.Security;
 
 public sealed class DeviceIdentity : IDisposable
 {
+    public static readonly TimeSpan DefaultClockSkewTolerance = TimeSpan.FromHours(48);
+
     public Guid DeviceId { get; }
     public string DisplayName { get; }
     public X509Certificate2 Certificate { get; }
@@ -58,7 +60,7 @@ public sealed class DeviceIdentity : IDisposable
         return new DeviceIdentity(id, displayName, CreateSelfSignedCertificate(id));
     }
 
-    public static X509Certificate2 CreateSelfSignedCertificate(Guid deviceId)
+    public static X509Certificate2 CreateSelfSignedCertificate(Guid deviceId, DateTimeOffset? nowOverride = null)
     {
         using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         string shortId = deviceId.ToString("N")[..8];
@@ -71,23 +73,37 @@ public sealed class DeviceIdentity : IDisposable
         san.AddUri(new Uri($"urn:kitdrop:device:{deviceId:D}"));
         req.CertificateExtensions.Add(san.Build());
 
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        using X509Certificate2 eph = req.CreateSelfSigned(now.AddMinutes(-5), now.AddYears(10));
+        DateTimeOffset now = nowOverride ?? DateTimeOffset.UtcNow;
+        using X509Certificate2 eph = req.CreateSelfSigned(now.AddDays(-30), now.AddYears(10));
         return new X509Certificate2(eph.Export(X509ContentType.Pfx, string.Empty), string.Empty, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.UserKeySet);
     }
 
     public static byte[] ComputeSpkiSha256(X509Certificate2 certificate) =>
         SHA256.HashData(certificate.PublicKey.ExportSubjectPublicKeyInfo());
 
-    public static bool VerifySelfSignedCertificate(X509Certificate2 certificate)
+    public static bool VerifySelfSignedCertificate(X509Certificate2 certificate) =>
+        VerifySelfSignedCertificate(certificate, DefaultClockSkewTolerance, TimeProvider.System);
+
+    public static bool VerifySelfSignedCertificate(
+        X509Certificate2 certificate,
+        TimeSpan clockSkewTolerance,
+        TimeProvider? timeProvider = null)
     {
         if (certificate.GetECDsaPublicKey() is null) return false;
-        DateTime now = DateTime.UtcNow;
-        if (now < certificate.NotBefore.ToUniversalTime() || now > certificate.NotAfter.ToUniversalTime()) return false;
+        DateTimeOffset now = (timeProvider ?? TimeProvider.System).GetUtcNow();
+        DateTimeOffset notBefore = new DateTimeOffset(certificate.NotBefore.ToUniversalTime(), TimeSpan.Zero);
+        DateTimeOffset notAfter = new DateTimeOffset(certificate.NotAfter.ToUniversalTime(), TimeSpan.Zero);
+
+        if (now + clockSkewTolerance < notBefore || now - clockSkewTolerance > notAfter)
+        {
+            return false;
+        }
+
         using var chain = new X509Chain();
         chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
         chain.ChainPolicy.CustomTrustStore.Add(certificate);
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        chain.ChainPolicy.VerificationFlags = X509VerificationFlags.IgnoreNotTimeValid;
         return chain.Build(certificate);
     }
 

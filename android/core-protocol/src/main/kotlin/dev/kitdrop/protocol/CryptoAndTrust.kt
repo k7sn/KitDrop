@@ -44,7 +44,11 @@ class DeviceIdentity(
         return "kitdrop://pair?v=1&id=$deviceId&fp=$fingerprintHex&host=$host&port=$port&token=${pairToken.toHexLower()}&name=$enc"
     }
 
-    fun createMutualTls13Context(onPeerCertificate: (X509Certificate, ByteArray) -> Unit): SSLContext {
+    fun createMutualTls13Context(
+        clockSkewMs: Long = DEFAULT_CLOCK_SKEW_MS,
+        nowClockMs: () -> Long = { System.currentTimeMillis() },
+        onPeerCertificate: (X509Certificate, ByteArray) -> Unit,
+    ): SSLContext {
         val pwd = CharArray(0)
         val ks = KeyStore.getInstance("PKCS12").apply {
             load(null, pwd)
@@ -57,8 +61,7 @@ class DeviceIdentity(
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
             private fun check(c: Array<out X509Certificate>?) {
                 if (c.isNullOrEmpty()) throw CertificateException("Empty certificate chain.")
-                c[0].checkValidity()
-                c[0].verify(c[0].publicKey)
+                verifySelfSignedWithSkew(c[0], clockSkewMs, nowClockMs())
                 onPeerCertificate(c[0], computeSpkiSha256(c[0]))
             }
         }
@@ -66,26 +69,43 @@ class DeviceIdentity(
     }
 
     companion object {
-        fun createEphemeral(displayName: String = "KitDrop-Android"): DeviceIdentity {
+        const val DEFAULT_CLOCK_SKEW_MS: Long = 48L * 60L * 60L * 1000L
+
+        fun createEphemeral(displayName: String = "KitDrop-Android", nowMs: Long = System.currentTimeMillis()): DeviceIdentity {
             val id = UUID.randomUUID()
             val kp = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1"), SecureRandom()) }.generateKeyPair()
-            return DeviceIdentity(id, displayName, kp, SelfSignedX509Generator.generate(kp, id))
+            return DeviceIdentity(id, displayName, kp, SelfSignedX509Generator.generate(kp, id, nowMs))
         }
 
         fun computeSpkiSha256(certificate: X509Certificate): ByteArray =
             MessageDigest.getInstance("SHA-256").digest(certificate.publicKey.encoded)
+
+        fun verifySelfSignedWithSkew(
+            certificate: X509Certificate,
+            clockSkewMs: Long = DEFAULT_CLOCK_SKEW_MS,
+            nowMs: Long = System.currentTimeMillis(),
+        ) {
+            val notBefore = certificate.notBefore.time
+            val notAfter = certificate.notAfter.time
+            if (nowMs + clockSkewMs < notBefore || nowMs - clockSkewMs > notAfter) {
+                throw CertificateException("Certificate outside clock-skew tolerance window.")
+            }
+            certificate.verify(certificate.publicKey)
+        }
     }
 }
 
 internal object SelfSignedX509Generator {
-    fun generate(keyPair: KeyPair, deviceId: UUID): X509Certificate {
-        val now = System.currentTimeMillis()
+    private const val THIRTY_DAYS_MS = 30L * 24L * 60L * 60L * 1000L
+    private const val TEN_YEARS_MS = 3650L * 24L * 60L * 60L * 1000L
+
+    fun generate(keyPair: KeyPair, deviceId: UUID, nowMs: Long = System.currentTimeMillis()): X509Certificate {
         val serial = ByteArray(16).also { SecureRandom().nextBytes(it) }
         serial[0] = ((serial[0].toInt() and 0x7F) or 0x01).toByte()
         val shortId = deviceId.toString().replace("-", "").take(8)
         val cn = der(0x30, der(0x31, der(0x30, derOid(2, 5, 4, 3), der(0x0C, "KitDrop-$shortId".toByteArray()))))
         val alg = der(0x30, derOid(1, 2, 840, 10045, 4, 3, 2))
-        val valSeq = der(0x30, utc(Date(now - 300_000L)), utc(Date(now + 315_360_000_000L)))
+        val valSeq = der(0x30, utc(Date(nowMs - THIRTY_DAYS_MS)), utc(Date(nowMs + TEN_YEARS_MS)))
         val exts = der(0xA3, der(0x30,
             der(0x30, derOid(2, 5, 29, 19), byteArrayOf(1, 1, 0xFF.toByte()), der(0x04, der(0x30))),
             der(0x30, derOid(2, 5, 29, 15), byteArrayOf(1, 1, 0xFF.toByte()), der(0x04, byteArrayOf(3, 2, 7, 0x80.toByte()))),
@@ -165,8 +185,12 @@ data class QrPairingPayload(
     }
 }
 
-class TrustStore(private val clockMs: () -> Long = { System.currentTimeMillis() }) {
+class TrustStore(
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val monotonicMs: () -> Long = clockMs,
+) {
     private val map = LinkedHashMap<UUID, TrustEntry>()
+    private val monotonicExpiry = LinkedHashMap<UUID, Long>()
 
     @Synchronized
     fun evaluatePeer(deviceId: UUID, fpHex: String): TrustEvaluation {
@@ -189,7 +213,13 @@ class TrustStore(private val clockMs: () -> Long = { System.currentTimeMillis() 
         if (prev != null && !prev.pinnedFingerprintHex.equals(norm, true) && !allowReplaceMismatch) {
             throw SecurityException("Fingerprint mismatch for peer $deviceId")
         }
-        val entry = TrustEntry(deviceId, displayName, norm, verifiedVia, policy, if (policy == AutoAcceptPolicy.SESSION_ONLY) clockMs() + sessionDurationMs else null)
+        val expiryWall = if (policy == AutoAcceptPolicy.SESSION_ONLY) clockMs() + sessionDurationMs else null
+        if (policy == AutoAcceptPolicy.SESSION_ONLY) {
+            monotonicExpiry[deviceId] = monotonicMs() + sessionDurationMs
+        } else {
+            monotonicExpiry.remove(deviceId)
+        }
+        val entry = TrustEntry(deviceId, displayName, norm, verifiedVia, policy, expiryWall)
         map[deviceId] = entry
         return entry
     }
@@ -202,8 +232,12 @@ class TrustStore(private val clockMs: () -> Long = { System.currentTimeMillis() 
             AutoAcceptPolicy.ALWAYS_ASK -> false
             AutoAcceptPolicy.TRUSTED_PEERS -> true
             AutoAcceptPolicy.SESSION_ONLY -> {
-                val ok = e.sessionExpiryEpochMs != null && clockMs() <= e.sessionExpiryEpochMs
-                if (!ok) map[deviceId] = e.copy(autoAcceptPolicy = AutoAcceptPolicy.ALWAYS_ASK, sessionExpiryEpochMs = null)
+                val exp = monotonicExpiry[deviceId]
+                val ok = exp != null && monotonicMs() <= exp
+                if (!ok) {
+                    monotonicExpiry.remove(deviceId)
+                    map[deviceId] = e.copy(autoAcceptPolicy = AutoAcceptPolicy.ALWAYS_ASK, sessionExpiryEpochMs = null)
+                }
                 ok
             }
         }

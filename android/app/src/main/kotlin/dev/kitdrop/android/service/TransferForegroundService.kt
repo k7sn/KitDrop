@@ -49,6 +49,7 @@ class TransferForegroundService : Service() {
     private val binder = LocalBinder()
     private val executor: ExecutorService = Executors.newCachedThreadPool()
     private lateinit var lockCoordinator: TransferLockCoordinator
+    private lateinit var networkMonitor: WifiNetworkMonitor
     private lateinit var notificationManager: NotificationManager
     private lateinit var identity: DeviceIdentity
     private val trustStore = TrustStore()
@@ -59,6 +60,11 @@ class TransferForegroundService : Service() {
         super.onCreate()
         notificationManager = getSystemService(NotificationManager::class.java)
         lockCoordinator = TransferLockCoordinator(AndroidTransferLockBackend(this))
+        networkMonitor = WifiNetworkMonitor(this) { available ->
+            if (!available && receiverSocket != null) {
+                updateNotification("KitDrop waiting for Wi-Fi", "No active LAN network", null)
+            }
+        }
         identity = DeviceIdentity.createEphemeral(Build.MODEL ?: "Android")
         ensureChannel()
     }
@@ -70,6 +76,7 @@ class TransferForegroundService : Service() {
             ACTION_START_RECEIVER -> {
                 val port = intent.getIntExtra(EXTRA_PORT, ProtocolConstants.TRANSFER_TCP_PORT)
                 startReceiverLoop(port)
+                return START_STICKY
             }
             ACTION_SEND_URIS -> {
                 val host = intent.getStringExtra(EXTRA_HOST) ?: return START_NOT_STICKY
@@ -80,9 +87,11 @@ class TransferForegroundService : Service() {
                 if (uris.isNotEmpty()) {
                     sendUris(host, port, uris, expectedFp)
                 }
+                return START_NOT_STICKY
             }
             ACTION_STOP -> {
                 stopReceiverAndService()
+                return START_NOT_STICKY
             }
         }
         return START_NOT_STICKY
@@ -92,6 +101,7 @@ class TransferForegroundService : Service() {
         if (receiverSocket != null) return
         promoteForeground("KitDrop ready", "Listening on TLS 1.3 port $port", progressPercent = null)
         lockCoordinator.setDiscoveryEnabled(true)
+        networkMonitor.start()
 
         executor.execute {
             try {
@@ -147,6 +157,7 @@ class TransferForegroundService : Service() {
     fun stopReceiverAndService() {
         runCatching { receiverSocket?.close() }
         receiverSocket = null
+        networkMonitor.stop()
         lockCoordinator.releaseAll()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -154,6 +165,7 @@ class TransferForegroundService : Service() {
 
     override fun onDestroy() {
         runCatching { receiverSocket?.close() }
+        networkMonitor.stop()
         lockCoordinator.releaseAll()
         executor.shutdownNow()
         super.onDestroy()

@@ -110,9 +110,21 @@ public sealed class PartFileManager : IDisposable
         foreach (string seg in rel.Split('/'))
         {
             cur = Path.Combine(cur, seg);
-            if ((Directory.Exists(cur) && new DirectoryInfo(cur).LinkTarget is not null) || (File.Exists(cur) && new FileInfo(cur).LinkTarget is not null))
+            if (Directory.Exists(cur))
             {
-                throw new InvalidOperationException($"Refusing symlink in path: {cur}");
+                var di = new DirectoryInfo(cur);
+                if (di.LinkTarget is not null || (di.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new InvalidOperationException($"Refusing reparse/symlink directory in path: {cur}");
+                }
+            }
+            else if (File.Exists(cur))
+            {
+                var fi = new FileInfo(cur);
+                if (fi.LinkTarget is not null || (fi.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new InvalidOperationException($"Refusing reparse/symlink file in path: {cur}");
+                }
             }
         }
 
@@ -263,6 +275,8 @@ public sealed class TransferServerOptions
 {
     public required string ReceiveDirectory { get; init; }
     public AutoAcceptPolicy DefaultPolicyForUntrusted { get; init; } = AutoAcceptPolicy.AlwaysAsk;
+    public TimeSpan FrameTimeout { get; init; } = TimeSpan.FromSeconds(30);
+    public Func<string, long>? AvailableDiskBytesProvider { get; init; }
     public Func<string, string, Task<bool>>? ConfirmSasAsync { get; init; }
     public Func<Guid, string, OfferPayload, Task<bool>>? ConfirmOfferAsync { get; init; }
     public Func<byte[], bool>? ValidateQrToken { get; init; }
@@ -273,6 +287,7 @@ public sealed class TransferClientOptions
 {
     public string? ExpectedFingerprintHex { get; init; }
     public byte[]? QrPairToken { get; init; }
+    public TimeSpan FrameTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public Func<string, string, Task<bool>>? ConfirmSasAsync { get; init; }
     public Action<TransferProgressSnapshot>? OnProgress { get; init; }
 }
@@ -293,6 +308,7 @@ public sealed class TransferEngine
     public async Task<TransferSummary> AcceptSingleSessionAsync(TcpListener listener, TransferServerOptions opts, CancellationToken ct = default)
     {
         using TcpClient client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+        client.NoDelay = true;
         return await HandleInboundClientAsync(client, opts, ct).ConfigureAwait(false);
     }
 
@@ -303,7 +319,7 @@ public sealed class TransferEngine
         {
             if (cert is null) return false;
             var x = cert as X509Certificate2 ?? new X509Certificate2(cert);
-            if (!DeviceIdentity.VerifySelfSignedCertificate(x)) return false;
+            if (!DeviceIdentity.VerifySelfSignedCertificate(x, DeviceIdentity.DefaultClockSkewTolerance, _tp)) return false;
             peerFp = DeviceIdentity.ComputeSpkiSha256(x);
             return true;
         });
@@ -321,7 +337,7 @@ public sealed class TransferEngine
         if (ssl.SslProtocol != SslProtocols.Tls13 || peerFp is null) throw new AuthenticationException("Mutual TLS 1.3 failed.");
         string peerFpHex = Convert.ToHexString(peerFp).ToLowerInvariant();
 
-        (FrameHeader h1, byte[] p1) = await ReadFrameAsync(ssl, ct).ConfigureAwait(false);
+        (FrameHeader h1, byte[] p1) = await ReadFrameWithTimeoutAsync(ssl, opts.FrameTimeout, ct).ConfigureAwait(false);
         if (h1.Type != FrameType.Hello) throw new InvalidOperationException("Expected HELLO.");
         HelloPayload hello = WirePayloadCodec.DecodeHello(p1);
         var peerId = new Guid(hello.DeviceId);
@@ -338,7 +354,7 @@ public sealed class TransferEngine
 
         if (eval == TrustEvaluation.Untrusted)
         {
-            (FrameHeader hp, byte[] pp) = await ReadFrameAsync(ssl, ct).ConfigureAwait(false);
+            (FrameHeader hp, byte[] pp) = await ReadFrameWithTimeoutAsync(ssl, opts.FrameTimeout, ct).ConfigureAwait(false);
             if (hp.Type != FrameType.PairRequest) throw new AuthenticationException("Expected PAIR_REQUEST.");
             PairRequestPayload req = WirePayloadCodec.DecodePairRequest(pp);
             bool ok = false;
@@ -365,7 +381,7 @@ public sealed class TransferEngine
             await WriteFrameAsync(ssl, FrameType.PairResponse, WirePayloadCodec.EncodePairResponse(new PairResponsePayload(PairingResponseStatus.Accepted, 0)), ct: ct).ConfigureAwait(false);
         }
 
-        (FrameHeader ho, byte[] po) = await ReadFrameAsync(ssl, ct).ConfigureAwait(false);
+        (FrameHeader ho, byte[] po) = await ReadFrameWithTimeoutAsync(ssl, opts.FrameTimeout, ct).ConfigureAwait(false);
         if (ho.Type != FrameType.Offer) throw new InvalidOperationException("Expected OFFER.");
         OfferPayload offer = WirePayloadCodec.DecodeOffer(po);
 
@@ -378,7 +394,7 @@ public sealed class TransferEngine
 
         var staging = new Dictionary<uint, (OfferFileEntry Offer, PartFileManager Mgr)>();
         var acceptEntries = new List<AcceptFileEntry>(offer.Files.Count);
-        long initialBytes = 0;
+        ulong initialBytes = 0;
 
         try
         {
@@ -388,24 +404,50 @@ public sealed class TransferEngine
                 PartResumePlan plan = mgr.PrepareStaging();
                 staging[f.FileId] = (f, mgr);
                 acceptEntries.Add(new AcceptFileEntry(f.FileId, plan.ResumeOffset, plan.PrefixSha256));
-                initialBytes += (long)plan.ResumeOffset;
+                initialBytes += plan.ResumeOffset;
+            }
+
+            try
+            {
+                DiskSpaceGuard.EnsureSufficientSpace(
+                    opts.ReceiveDirectory,
+                    offer.TotalBytes,
+                    initialBytes,
+                    availableBytesProvider: opts.AvailableDiskBytesProvider);
+            }
+            catch (IOException)
+            {
+                await WriteFrameAsync(ssl, FrameType.Decline, WirePayloadCodec.EncodeDecline(new DeclinePayload(offer.TransferId, (ushort)ProtocolErrorCode.InsufficientSpace)), ct: ct).ConfigureAwait(false);
+                throw;
             }
 
             await WriteFrameAsync(ssl, FrameType.Accept, WirePayloadCodec.EncodeAccept(new AcceptPayload(offer.TransferId, acceptEntries)), ct: ct).ConfigureAwait(false);
-            var meter = new ThroughputMeter((long)offer.TotalBytes, initialBytes, timeProvider: _tp);
+            var meter = new ThroughputMeter((long)offer.TotalBytes, (long)initialBytes, timeProvider: _tp);
             string txHex = Convert.ToHexString(offer.TransferId).ToLowerInvariant();
             var outPaths = new List<string>(offer.Files.Count);
             uint verified = 0;
 
             while (verified < offer.Files.Count)
             {
-                (FrameHeader fh, byte[] fp) = await ReadFrameAsync(ssl, ct).ConfigureAwait(false);
+                (FrameHeader fh, byte[] fp) = await ReadFrameWithTimeoutAsync(ssl, opts.FrameTimeout, ct).ConfigureAwait(false);
                 if (fh.Type == FrameType.ChunkData)
                 {
                     ChunkDataPayload c = WirePayloadCodec.DecodeChunkData(fp);
                     (OfferFileEntry fo, PartFileManager mgr) = staging[c.FileId];
                     if ((fh.Flags & FrameFlags.TruncatePart) != 0 && c.Offset == 0) mgr.TruncateToZero();
-                    bool ok = mgr.VerifyAndWriteChunk(c.Offset, c.Data, c.ChunkSha256);
+
+                    bool ok;
+                    try
+                    {
+                        ok = mgr.VerifyAndWriteChunk(c.Offset, c.Data, c.ChunkSha256);
+                    }
+                    catch (IOException ioEx) when (DiskSpaceGuard.IsDiskFullException(ioEx))
+                    {
+                        await WriteFrameAsync(ssl, FrameType.ChunkAck, WirePayloadCodec.EncodeChunkAck(new ChunkAckPayload(offer.TransferId, c.FileId, mgr.ExpectedOffset, ChunkAckStatus.IoError)), ct: ct).ConfigureAwait(false);
+                        await WriteFrameAsync(ssl, FrameType.Error, WirePayloadCodec.EncodeError(new ErrorPayload(ProtocolErrorCode.InsufficientSpace, "Receiver disk full.")), ct: ct).ConfigureAwait(false);
+                        throw;
+                    }
+
                     await WriteFrameAsync(ssl, FrameType.ChunkAck, WirePayloadCodec.EncodeChunkAck(new ChunkAckPayload(offer.TransferId, c.FileId, mgr.ExpectedOffset, ok ? ChunkAckStatus.Ok : ChunkAckStatus.ChunkHashMismatch)), ct: ct).ConfigureAwait(false);
                     if (!ok) { mgr.PurgeCorruptedStaging(); throw new InvalidDataException($"Chunk SHA-256 mismatch for {fo.RelativePath}."); }
                     meter.RecordBytes(c.Data.Length);
@@ -443,7 +485,7 @@ public sealed class TransferEngine
 
     public async Task<TransferSummary> SendFilesAsync(string host, ushort port, IReadOnlyList<TransferFileInput> inputs, TransferClientOptions opts, CancellationToken ct = default)
     {
-        using var tcp = new TcpClient();
+        using var tcp = new TcpClient { NoDelay = true };
         await tcp.ConnectAsync(host, port, ct).ConfigureAwait(false);
 
         byte[]? serverFp = null;
@@ -451,7 +493,7 @@ public sealed class TransferEngine
         {
             if (cert is null) return false;
             var x = cert as X509Certificate2 ?? new X509Certificate2(cert);
-            if (!DeviceIdentity.VerifySelfSignedCertificate(x)) return false;
+            if (!DeviceIdentity.VerifySelfSignedCertificate(x, DeviceIdentity.DefaultClockSkewTolerance, _tp)) return false;
             serverFp = DeviceIdentity.ComputeSpkiSha256(x);
             return true;
         });
@@ -477,7 +519,7 @@ public sealed class TransferEngine
         byte[] clientNonce = RandomNumberGenerator.GetBytes(32);
         await WriteFrameAsync(ssl, FrameType.Hello, WirePayloadCodec.EncodeHello(new HelloPayload(1, PeerPlatform.Windows, 1, _identity.DeviceId.ToByteArray(), clientNonce, _identity.DisplayName)), ct: ct).ConfigureAwait(false);
 
-        (FrameHeader ha, byte[] pa) = await ReadFrameAsync(ssl, ct).ConfigureAwait(false);
+        (FrameHeader ha, byte[] pa) = await ReadFrameWithTimeoutAsync(ssl, opts.FrameTimeout, ct).ConfigureAwait(false);
         if (ha.Type != FrameType.HelloAck) throw new InvalidOperationException("Expected HELLO_ACK.");
         HelloAckPayload ack = WirePayloadCodec.DecodeHelloAck(pa);
         var serverId = new Guid(ack.DeviceId);
@@ -497,7 +539,7 @@ public sealed class TransferEngine
             }
             await WriteFrameAsync(ssl, FrameType.PairRequest, WirePayloadCodec.EncodePairRequest(new PairRequestPayload(method, confirm ? PairingAction.Confirm : PairingAction.Reject, method == PairingMethod.QrOob ? opts.QrPairToken! : Array.Empty<byte>())), ct: ct).ConfigureAwait(false);
             if (!confirm) throw new AuthenticationException("SAS rejected.");
-            (FrameHeader hpr, byte[] ppr) = await ReadFrameAsync(ssl, ct).ConfigureAwait(false);
+            (FrameHeader hpr, byte[] ppr) = await ReadFrameWithTimeoutAsync(ssl, opts.FrameTimeout, ct).ConfigureAwait(false);
             if (hpr.Type != FrameType.PairResponse || WirePayloadCodec.DecodePairResponse(ppr).Status != PairingResponseStatus.Accepted)
             {
                 throw new AuthenticationException("Pairing failed.");
@@ -523,8 +565,12 @@ public sealed class TransferEngine
         }
 
         await WriteFrameAsync(ssl, FrameType.Offer, WirePayloadCodec.EncodeOffer(new OfferPayload(transferId, totalBytes, offers)), ct: ct).ConfigureAwait(false);
-        (FrameHeader hd, byte[] pd) = await ReadFrameAsync(ssl, ct).ConfigureAwait(false);
-        if (hd.Type == FrameType.Decline) throw new OperationCanceledException("Offer declined.");
+        (FrameHeader hd, byte[] pd) = await ReadFrameWithTimeoutAsync(ssl, opts.FrameTimeout, ct).ConfigureAwait(false);
+        if (hd.Type == FrameType.Decline)
+        {
+            ushort reason = pd.Length >= 18 ? (ushort)((pd[16] << 8) | pd[17]) : (ushort)0;
+            throw new OperationCanceledException($"Offer declined (reason 0x{reason:X4}).");
+        }
         if (hd.Type != FrameType.Accept) throw new InvalidOperationException("Expected ACCEPT.");
         AcceptPayload accept = WirePayloadCodec.DecodeAccept(pd);
 
@@ -551,37 +597,87 @@ public sealed class TransferEngine
         {
             (string path, OfferFileEntry oe) = sources[a.FileId];
             (ulong off, bool truncFirst) = plan[a.FileId];
-            if (oe.SizeBytes > 0)
+
+            if (oe.SizeBytes > off)
             {
-                await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                fs.Position = (long)off;
-                while (off < oe.SizeBytes)
+                ulong remainingBytes = oe.SizeBytes - off;
+                long expectedChunks = (long)((remainingBytes + (ulong)ProtocolConstants.MaxChunkSize - 1) / (ulong)ProtocolConstants.MaxChunkSize);
+
+                using var window = new SemaphoreSlim(ProtocolConstants.InFlightChunkWindow, ProtocolConstants.InFlightChunkWindow);
+                using var fileCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var chunkSizes = new System.Collections.Concurrent.ConcurrentQueue<int>();
+
+                Task ackTask = Task.Run(async () =>
                 {
-                    int r = await ReadFullOrEofAsync(fs, chunkBuf.AsMemory(0, (int)Math.Min((ulong)chunkBuf.Length, oe.SizeBytes - off)), ct).ConfigureAwait(false);
-                    if (r == 0) break;
-                    byte[] data = chunkBuf.AsSpan(0, r).ToArray();
-                    byte flags = truncFirst && off == 0 ? FrameFlags.TruncatePart : FrameFlags.None;
-                    await WriteFrameAsync(ssl, FrameType.ChunkData, WirePayloadCodec.EncodeChunkData(new ChunkDataPayload(transferId, a.FileId, off, SHA256.HashData(data), data)), flags, ct).ConfigureAwait(false);
-                    (FrameHeader hAck, byte[] pAck) = await ReadFrameAsync(ssl, ct).ConfigureAwait(false);
-                    if (hAck.Type != FrameType.ChunkAck || WirePayloadCodec.DecodeChunkAck(pAck).Status != ChunkAckStatus.Ok)
+                    try
                     {
-                        throw new InvalidDataException("Chunk rejected by receiver.");
+                        for (long acked = 0; acked < expectedChunks; acked++)
+                        {
+                            (FrameHeader hAck, byte[] pAck) = await ReadFrameWithTimeoutAsync(ssl, opts.FrameTimeout, fileCts.Token).ConfigureAwait(false);
+                            if (hAck.Type == FrameType.Ping)
+                            {
+                                acked--;
+                                continue;
+                            }
+                            if (hAck.Type == FrameType.Error)
+                            {
+                                throw new InvalidDataException("Receiver reported transfer error.");
+                            }
+                            if (hAck.Type != FrameType.ChunkAck || WirePayloadCodec.DecodeChunkAck(pAck).Status != ChunkAckStatus.Ok)
+                            {
+                                throw new InvalidDataException("Chunk rejected by receiver.");
+                            }
+                            if (chunkSizes.TryDequeue(out int chunkLen))
+                            {
+                                meter.RecordBytes(chunkLen);
+                                opts.OnProgress?.Invoke(meter.CreateSnapshot(txHex, oe.RelativePath));
+                            }
+                            window.Release();
+                        }
                     }
-                    off += (ulong)r;
-                    truncFirst = false;
-                    meter.RecordBytes(r);
-                    opts.OnProgress?.Invoke(meter.CreateSnapshot(txHex, oe.RelativePath));
+                    catch
+                    {
+                        fileCts.Cancel();
+                        throw;
+                    }
+                }, CancellationToken.None);
+
+                try
+                {
+                    await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    fs.Position = (long)off;
+                    while (off < oe.SizeBytes)
+                    {
+                        int r = await ReadFullOrEofAsync(fs, chunkBuf.AsMemory(0, (int)Math.Min((ulong)chunkBuf.Length, oe.SizeBytes - off)), fileCts.Token).ConfigureAwait(false);
+                        if (r == 0) break;
+                        await window.WaitAsync(fileCts.Token).ConfigureAwait(false);
+                        byte[] data = chunkBuf.AsSpan(0, r).ToArray();
+                        byte flags = truncFirst && off == 0 ? FrameFlags.TruncatePart : FrameFlags.None;
+                        chunkSizes.Enqueue(r);
+                        await WriteFrameAsync(ssl, FrameType.ChunkData, WirePayloadCodec.EncodeChunkData(new ChunkDataPayload(transferId, a.FileId, off, SHA256.HashData(data), data)), flags, fileCts.Token).ConfigureAwait(false);
+                        off += (ulong)r;
+                        truncFirst = false;
+                    }
                 }
+                catch
+                {
+                    fileCts.Cancel();
+                    try { await ackTask.ConfigureAwait(false); } catch { }
+                    throw;
+                }
+
+                await ackTask.ConfigureAwait(false);
             }
+
             await WriteFrameAsync(ssl, FrameType.FileComplete, WirePayloadCodec.EncodeFileComplete(new FileCompletePayload(transferId, a.FileId, oe.SizeBytes, oe.FileSha256)), ct: ct).ConfigureAwait(false);
-            (FrameHeader hv, byte[] pv) = await ReadFrameAsync(ssl, ct).ConfigureAwait(false);
+            (FrameHeader hv, byte[] pv) = await ReadFrameWithTimeoutAsync(ssl, opts.FrameTimeout, ct).ConfigureAwait(false);
             if (hv.Type != FrameType.FileVerified || WirePayloadCodec.DecodeFileVerified(pv).Status != FileVerifyStatus.VerifiedOk)
             {
                 throw new InvalidDataException($"Receiver verification failed for {oe.RelativePath}.");
             }
         }
 
-        (FrameHeader hDone, byte[] pDone) = await ReadFrameAsync(ssl, ct).ConfigureAwait(false);
+        (FrameHeader hDone, byte[] pDone) = await ReadFrameWithTimeoutAsync(ssl, opts.FrameTimeout, ct).ConfigureAwait(false);
         if (hDone.Type != FrameType.TransferComplete) throw new InvalidOperationException("Expected TRANSFER_COMPLETE.");
         TransferCompletePayload done = WirePayloadCodec.DecodeTransferComplete(pDone);
         return new TransferSummary(new Guid(transferId), ack.DisplayName, serverId, serverFpHex, (int)done.VerifiedFiles, (long)totalBytes, meter.GetBytesPerSecond(), Array.Empty<string>());
@@ -594,13 +690,15 @@ public sealed class TransferEngine
         await s.FlushAsync(ct).ConfigureAwait(false);
     }
 
-    private static async Task<(FrameHeader Header, byte[] Payload)> ReadFrameAsync(Stream s, CancellationToken ct)
+    private static async Task<(FrameHeader Header, byte[] Payload)> ReadFrameWithTimeoutAsync(Stream s, TimeSpan timeout, CancellationToken ct)
     {
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        readCts.CancelAfter(timeout);
         byte[] hdr = new byte[ProtocolConstants.FrameHeaderSize];
-        await s.ReadExactlyAsync(hdr, ct).ConfigureAwait(false);
+        await s.ReadExactlyAsync(hdr, readCts.Token).ConfigureAwait(false);
         FrameHeader h = FrameCodec.DecodeHeader(hdr);
         byte[] body = h.PayloadLength == 0 ? Array.Empty<byte>() : new byte[h.PayloadLength];
-        if (body.Length > 0) await s.ReadExactlyAsync(body, ct).ConfigureAwait(false);
+        if (body.Length > 0) await s.ReadExactlyAsync(body, readCts.Token).ConfigureAwait(false);
         return (h, body);
     }
 

@@ -21,6 +21,7 @@ public sealed class TrustStore
     private readonly string? _storagePath;
     private readonly TimeProvider _timeProvider;
     private readonly Dictionary<Guid, TrustEntry> _entries = new();
+    private readonly Dictionary<Guid, (long StartTicks, TimeSpan Duration)> _monotonicSessions = new();
 
     public TrustStore(string? storagePath = null, TimeProvider? timeProvider = null)
     {
@@ -66,6 +67,8 @@ public sealed class TrustStore
     {
         string fp = spkiSha256Hex.ToLowerInvariant();
         DateTimeOffset now = _timeProvider.GetUtcNow();
+        TimeSpan duration = sessionDuration ?? TimeSpan.FromMinutes(10);
+
         lock (_sync)
         {
             if (_entries.TryGetValue(deviceId, out TrustEntry? existing) &&
@@ -74,8 +77,26 @@ public sealed class TrustStore
             {
                 throw new InvalidOperationException($"Fingerprint mismatch for {deviceId}; explicit re-verification required.");
             }
-            DateTimeOffset? exp = policy == AutoAcceptPolicy.SessionOnly ? now.Add(sessionDuration ?? TimeSpan.FromMinutes(10)) : null;
-            var updated = new TrustEntry(deviceId.ToString("D"), string.IsNullOrWhiteSpace(displayName) ? "KitDrop Peer" : displayName.Trim(), fp, verifiedVia, policy, exp, existing?.FirstSeenUtc ?? now, now);
+
+            DateTimeOffset? exp = policy == AutoAcceptPolicy.SessionOnly ? now.Add(duration) : null;
+            if (policy == AutoAcceptPolicy.SessionOnly)
+            {
+                _monotonicSessions[deviceId] = (_timeProvider.GetTimestamp(), duration);
+            }
+            else
+            {
+                _monotonicSessions.Remove(deviceId);
+            }
+
+            var updated = new TrustEntry(
+                deviceId.ToString("D"),
+                string.IsNullOrWhiteSpace(displayName) ? "KitDrop Peer" : displayName.Trim(),
+                fp,
+                verifiedVia,
+                policy,
+                exp,
+                existing?.FirstSeenUtc ?? now,
+                now);
             _entries[deviceId] = updated;
             Save();
             return updated;
@@ -84,7 +105,6 @@ public sealed class TrustStore
 
     public bool ShouldAutoAccept(Guid deviceId, string spkiSha256Hex)
     {
-        DateTimeOffset now = _timeProvider.GetUtcNow();
         lock (_sync)
         {
             if (!_entries.TryGetValue(deviceId, out TrustEntry? entry)) return false;
@@ -92,7 +112,12 @@ public sealed class TrustStore
             if (entry.AutoAcceptPolicy == AutoAcceptPolicy.TrustedPeers) return true;
             if (entry.AutoAcceptPolicy == AutoAcceptPolicy.SessionOnly)
             {
-                if (entry.SessionExpiryUtc.HasValue && now <= entry.SessionExpiryUtc.Value) return true;
+                if (_monotonicSessions.TryGetValue(deviceId, out (long StartTicks, TimeSpan Duration) session) &&
+                    _timeProvider.GetElapsedTime(session.StartTicks) <= session.Duration)
+                {
+                    return true;
+                }
+                _monotonicSessions.Remove(deviceId);
                 _entries[deviceId] = entry with { AutoAcceptPolicy = AutoAcceptPolicy.AlwaysAsk, SessionExpiryUtc = null };
                 Save();
             }

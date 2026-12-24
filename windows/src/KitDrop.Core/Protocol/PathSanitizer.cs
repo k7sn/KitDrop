@@ -48,6 +48,10 @@ public static class PathSanitizer
             {
                 throw new ArgumentException("Relative path contains invalid segment.", nameof(rawPath));
             }
+            if (segment.Length > 255)
+            {
+                throw new ArgumentException("Path segment exceeds 255 characters.", nameof(rawPath));
+            }
             if (segment.EndsWith('.') || segment.EndsWith(' '))
             {
                 throw new ArgumentException("Path segment must not end with dot or space.", nameof(rawPath));

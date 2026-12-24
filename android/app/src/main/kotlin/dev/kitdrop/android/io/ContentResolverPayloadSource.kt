@@ -2,9 +2,11 @@ package dev.kitdrop.android.io
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import dev.kitdrop.protocol.PathSanitizer
 import dev.kitdrop.protocol.PayloadSource
+import java.io.File
 import java.io.InputStream
 import java.security.MessageDigest
 
@@ -19,7 +21,7 @@ class ContentResolverPayloadSource(
 
     init {
         val (queriedName, queriedSize) = queryMetadata(fallbackName)
-        relativePath = PathSanitizer.validateRelativePath(queriedName)
+        relativePath = PathSanitizer.validateRelativePath(normalizeSafeFileName(queriedName, fallbackName))
         sizeBytes = if (queriedSize >= 0L) queriedSize else measureStreamLength()
     }
 
@@ -50,7 +52,7 @@ class ContentResolverPayloadSource(
                     val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
                     if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-                        name = sanitizeLeafName(cursor.getString(nameIdx), fallbackName)
+                        name = cursor.getString(nameIdx) ?: fallbackName
                     }
                     if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
                         size = cursor.getLong(sizeIdx)
@@ -74,9 +76,59 @@ class ContentResolverPayloadSource(
     }
 
     companion object {
-        fun sanitizeLeafName(rawName: String?, fallback: String): String {
-            val trimmed = rawName?.trim()?.replace('\\', '/')?.substringAfterLast('/') ?: ""
-            return if (trimmed.isEmpty()) fallback else trimmed
+        private val RESERVED_NAMES = setOf(
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        )
+
+        fun normalizeSafeFileName(rawName: String?, fallback: String): String {
+            val leaf = rawName?.trim()?.replace('\\', '/')?.substringAfterLast('/') ?: ""
+            val stripped = buildString(leaf.length) {
+                for (ch in leaf) {
+                    if (ch.code >= 0x20 && ch.code != 0x7F && ch !in "<>:\"/\\|?*") {
+                        append(ch)
+                    } else {
+                        append('_')
+                    }
+                }
+            }.trimEnd('.', ' ')
+            if (stripped.isEmpty()) return fallback
+            val stem = stripped.substringBefore('.').uppercase()
+            val safe = if (stem in RESERVED_NAMES) "_$stripped" else stripped
+            val lower = safe.lowercase()
+            return if (lower.endsWith(".part") || lower.endsWith(".kdmeta")) "${safe}_file" else safe
+        }
+    }
+}
+
+class SafDestinationManager(private val contentResolver: ContentResolver) {
+    fun exportVerifiedFileToTree(
+        verifiedSourceFile: File,
+        treeUri: Uri,
+        relativeName: String,
+        mimeType: String = "application/octet-stream",
+    ): Uri {
+        val safeName = PathSanitizer.validateRelativePath(
+            ContentResolverPayloadSource.normalizeSafeFileName(relativeName, "received.bin"),
+        )
+        val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+        val tempDocUri = DocumentsContract.createDocument(contentResolver, parentDocUri, mimeType, "$safeName.part")
+            ?: error("Unable to create SAF staging document for $safeName")
+
+        try {
+            contentResolver.openOutputStream(tempDocUri, "w")?.use { out ->
+                verifiedSourceFile.inputStream().use { inp ->
+                    inp.copyTo(out, 64 * 1024)
+                }
+                out.flush()
+            } ?: error("Unable to open SAF output stream.")
+
+            return DocumentsContract.renameDocument(contentResolver, tempDocUri, safeName) ?: tempDocUri
+        } catch (t: Throwable) {
+            runCatching { DocumentsContract.deleteDocument(contentResolver, tempDocUri) }
+            throw t
         }
     }
 }

@@ -10,7 +10,7 @@ using KitDrop.Core.Security;
 namespace KitDrop.Core.Discovery;
 
 public sealed record MdnsAnnouncement(Guid DeviceId, string FingerprintHex, string Platform, string DisplayName, ushort Port, IPAddress Address);
-public sealed record DiscoveredPeer(Guid DeviceId, string DisplayName, PeerPlatform Platform, string FingerprintHex, IPAddress Address, ushort TransferPort, string Source, DateTimeOffset LastSeenUtc);
+public sealed record DiscoveredPeer(Guid DeviceId, string DisplayName, PeerPlatform Platform, string FingerprintHex, IPAddress Address, ushort TransferPort, string Source, long ObservedMonotonicTicks);
 
 public static class MdnsCodec
 {
@@ -241,14 +241,14 @@ public sealed class LanDiscoveryService : IAsyncDisposable
         _cts = new CancellationTokenSource();
         _udpClient = CreateClient(_udpPort);
         BoundUdpPort = (ushort)((IPEndPoint)_udpClient.Client.LocalEndPoint!).Port;
-        if (_enableMulticast) TryJoin(_udpClient, IPAddress.Parse(ProtocolConstants.DiscoveryIpv4Multicast));
+        if (_enableMulticast) TryJoinAllLanInterfaces(_udpClient, IPAddress.Parse(ProtocolConstants.DiscoveryIpv4Multicast));
 
         if (_enableMdns)
         {
             try
             {
                 _mdnsClient = CreateClient(ProtocolConstants.MdnsPort);
-                if (_enableMulticast) TryJoin(_mdnsClient, IPAddress.Parse(ProtocolConstants.MdnsIpv4Multicast));
+                if (_enableMulticast) TryJoinAllLanInterfaces(_mdnsClient, IPAddress.Parse(ProtocolConstants.MdnsIpv4Multicast));
                 _mdnsTask = Task.Run(() => ReceiveLoop(_mdnsClient, true, _cts.Token));
             }
             catch (SocketException)
@@ -282,9 +282,11 @@ public sealed class LanDiscoveryService : IAsyncDisposable
         await BroadcastAsync(ann, ct);
         if (_mdnsClient is not null && _enableMulticast)
         {
-            IPAddress ip = GetPrimaryIpv4() ?? IPAddress.Loopback;
-            byte[] mdns = MdnsCodec.EncodeServiceAnnouncement(new MdnsAnnouncement(_identity.DeviceId, _identity.FingerprintHex, "windows", _identity.DisplayName, _transferPort, ip));
-            await TrySend(_mdnsClient, mdns, new IPEndPoint(IPAddress.Parse(ProtocolConstants.MdnsIpv4Multicast), ProtocolConstants.MdnsPort), ct);
+            foreach (IPAddress ip in GetActiveLanIpv4Addresses())
+            {
+                byte[] mdns = MdnsCodec.EncodeServiceAnnouncement(new MdnsAnnouncement(_identity.DeviceId, _identity.FingerprintHex, "windows", _identity.DisplayName, _transferPort, ip));
+                await TrySend(_mdnsClient, mdns, new IPEndPoint(IPAddress.Parse(ProtocolConstants.MdnsIpv4Multicast), ProtocolConstants.MdnsPort), ct);
+            }
         }
     }
 
@@ -294,7 +296,7 @@ public sealed class LanDiscoveryService : IAsyncDisposable
         var id = new Guid(pkt.DeviceId);
         if (id == _identity.DeviceId) return;
         if (pkt.MessageType == DiscoveryMessageType.Goodbye) { _peers.TryRemove(id, out _); return; }
-        _peers[id] = new DiscoveredPeer(id, pkt.DisplayName, pkt.Platform, Convert.ToHexString(pkt.SpkiSha256).ToLowerInvariant(), senderIp, pkt.TransferPort, "udp", _timeProvider.GetUtcNow());
+        _peers[id] = new DiscoveredPeer(id, pkt.DisplayName, pkt.Platform, Convert.ToHexString(pkt.SpkiSha256).ToLowerInvariant(), senderIp, pkt.TransferPort, "udp", _timeProvider.GetTimestamp());
     }
 
     public void IngestMdnsDatagram(ReadOnlySpan<byte> raw, IPAddress senderIp)
@@ -302,16 +304,43 @@ public sealed class LanDiscoveryService : IAsyncDisposable
         MdnsAnnouncement? m = MdnsCodec.TryDecodeAnnouncement(raw, senderIp);
         if (m is null || m.DeviceId == _identity.DeviceId) return;
         PeerPlatform plat = m.Platform.Equals("android", StringComparison.OrdinalIgnoreCase) ? PeerPlatform.Android : PeerPlatform.Windows;
-        _peers[m.DeviceId] = new DiscoveredPeer(m.DeviceId, m.DisplayName, plat, m.FingerprintHex, m.Address, m.Port, "mdns", _timeProvider.GetUtcNow());
+        _peers[m.DeviceId] = new DiscoveredPeer(m.DeviceId, m.DisplayName, plat, m.FingerprintHex, m.Address, m.Port, "mdns", _timeProvider.GetTimestamp());
     }
 
     public void PruneExpiredPeers(TimeSpan ttl)
     {
-        DateTimeOffset cutoff = _timeProvider.GetUtcNow().Subtract(ttl);
         foreach (KeyValuePair<Guid, DiscoveredPeer> kv in _peers)
         {
-            if (kv.Value.LastSeenUtc < cutoff) _peers.TryRemove(kv.Key, out _);
+            if (_timeProvider.GetElapsedTime(kv.Value.ObservedMonotonicTicks) > ttl)
+            {
+                _peers.TryRemove(kv.Key, out _);
+            }
         }
+    }
+
+    public static IReadOnlyList<IPAddress> GetSubnetDirectedBroadcasts()
+    {
+        var results = new List<IPAddress>();
+        foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (ni.OperationalStatus != OperationalStatus.Up ||
+                ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
+                ni.NetworkInterfaceType == NetworkInterfaceType.Ppp)
+            {
+                continue;
+            }
+            foreach (UnicastIPAddressInformation uni in ni.GetIPProperties().UnicastAddresses)
+            {
+                if (uni.Address.AddressFamily != AddressFamily.InterNetwork || uni.IPv4Mask is null) continue;
+                byte[] ipBytes = uni.Address.GetAddressBytes();
+                byte[] maskBytes = uni.IPv4Mask.GetAddressBytes();
+                byte[] bcast = new byte[4];
+                for (int i = 0; i < 4; i++) bcast[i] = (byte)(ipBytes[i] | (byte)~maskBytes[i]);
+                results.Add(new IPAddress(bcast));
+            }
+        }
+        return results;
     }
 
     public async ValueTask DisposeAsync()
@@ -337,6 +366,10 @@ public sealed class LanDiscoveryService : IAsyncDisposable
         if (_enableMulticast)
         {
             await TrySend(_udpClient, payload, new IPEndPoint(IPAddress.Parse(ProtocolConstants.DiscoveryIpv4Multicast), port), ct);
+            foreach (IPAddress bcast in GetSubnetDirectedBroadcasts())
+            {
+                await TrySend(_udpClient, payload, new IPEndPoint(bcast, port), ct);
+            }
             await TrySend(_udpClient, payload, new IPEndPoint(IPAddress.Broadcast, port), ct);
         }
         else
@@ -391,12 +424,24 @@ public sealed class LanDiscoveryService : IAsyncDisposable
         return c;
     }
 
-    private static void TryJoin(UdpClient c, IPAddress grp) { try { c.JoinMulticastGroup(grp); } catch (SocketException) { } }
+    private static void TryJoinAllLanInterfaces(UdpClient c, IPAddress grp)
+    {
+        try { c.JoinMulticastGroup(grp); } catch (SocketException) { }
+        foreach (IPAddress localIp in GetActiveLanIpv4Addresses())
+        {
+            try { c.JoinMulticastGroup(grp, localIp); } catch (SocketException) { }
+        }
+    }
+
     private static async Task TrySend(UdpClient c, byte[] d, IPEndPoint ep, CancellationToken ct) { try { await c.SendAsync(d, ep, ct); } catch (SocketException) { } }
 
-    private static IPAddress? GetPrimaryIpv4() =>
+    private static IReadOnlyList<IPAddress> GetActiveLanIpv4Addresses() =>
         NetworkInterface.GetAllNetworkInterfaces()
-            .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+            .Where(n => n.OperationalStatus == OperationalStatus.Up &&
+                        n.NetworkInterfaceType != NetworkInterfaceType.Loopback &&
+                        n.NetworkInterfaceType != NetworkInterfaceType.Tunnel)
             .SelectMany(n => n.GetIPProperties().UnicastAddresses)
-            .FirstOrDefault(a => a.Address.AddressFamily == AddressFamily.InterNetwork)?.Address;
+            .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
+            .Select(a => a.Address)
+            .ToList();
 }
