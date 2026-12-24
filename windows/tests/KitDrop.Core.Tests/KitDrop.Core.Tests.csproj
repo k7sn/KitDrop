@@ -16,5 +16,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\KitDrop.Core\KitDrop.Core.csproj" />
+    <ProjectReference Include="..\..\src\KitDrop.Cli\KitDrop.Cli.csproj" />
   </ItemGroup>
 </Project>
