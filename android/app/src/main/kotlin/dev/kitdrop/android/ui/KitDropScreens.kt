@@ -198,7 +198,7 @@ private fun RadarScreen(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = onScanPeers, enabled = !uiState.scanning) {
-                            Text(if (uiState.scanning) "Scanning..." else "Scan LAN")
+                            Text(if (uiState.scanning) "Scanning" else "Scan LAN")
                         }
                         OutlinedButton(onClick = { showQrDialog = true }) {
                             Text("Pair URI")
@@ -217,7 +217,7 @@ private fun RadarScreen(
                 )
             }
         } else {
-            items(uiState.peers, key = { it.deviceId }) { peer ->
+            items(uiState.peers, key = { it.deviceId.toString() }) { peer ->
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(6.dp),
@@ -277,7 +277,7 @@ private fun RadarScreen(
                 OutlinedTextField(
                     value = qrInput,
                     onValueChange = { qrInput = it },
-                    label = { Text("kitdrop://pair?v=1&...") },
+                    label = { Text("kitdrop://pair?v=1&id=...") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )

@@ -136,6 +136,29 @@ public sealed class PartFileManager : IDisposable
         _expectedSha = (byte[])expectedSha256.Clone();
     }
 
+    public ulong InspectResumableBytes()
+    {
+        string shaHex = Convert.ToHexString(_expectedSha).ToLowerInvariant();
+        if (!File.Exists(_partPath) || !File.Exists(_metaPath)) return 0;
+        try
+        {
+            PartMeta? m = JsonSerializer.Deserialize<PartMeta>(File.ReadAllText(_metaPath));
+            var fi = new FileInfo(_partPath);
+            if (m is not null &&
+                m.FileSha256Hex.Equals(shaHex, StringComparison.OrdinalIgnoreCase) &&
+                m.TotalSize == _expectedSize &&
+                m.VerifiedOffset > 0 &&
+                m.VerifiedOffset <= (ulong)fi.Length &&
+                m.VerifiedOffset <= _expectedSize &&
+                m.VerifiedOffset % (ulong)ProtocolConstants.MaxChunkSize == 0)
+            {
+                return m.VerifiedOffset;
+            }
+        }
+        catch { }
+        return 0;
+    }
+
     public PartResumePlan PrepareStaging()
     {
         string? dir = Path.GetDirectoryName(_partPath);
@@ -398,13 +421,12 @@ public sealed class TransferEngine
 
         try
         {
+            ulong estimatedStagedBytes = 0;
             foreach (OfferFileEntry f in offer.Files)
             {
                 var mgr = new PartFileManager(opts.ReceiveDirectory, f.RelativePath, offer.TransferId, f.SizeBytes, f.FileSha256);
-                PartResumePlan plan = mgr.PrepareStaging();
                 staging[f.FileId] = (f, mgr);
-                acceptEntries.Add(new AcceptFileEntry(f.FileId, plan.ResumeOffset, plan.PrefixSha256));
-                initialBytes += plan.ResumeOffset;
+                estimatedStagedBytes += mgr.InspectResumableBytes();
             }
 
             try
@@ -412,13 +434,20 @@ public sealed class TransferEngine
                 DiskSpaceGuard.EnsureSufficientSpace(
                     opts.ReceiveDirectory,
                     offer.TotalBytes,
-                    initialBytes,
+                    estimatedStagedBytes,
                     availableBytesProvider: opts.AvailableDiskBytesProvider);
             }
             catch (IOException)
             {
                 await WriteFrameAsync(ssl, FrameType.Decline, WirePayloadCodec.EncodeDecline(new DeclinePayload(offer.TransferId, (ushort)ProtocolErrorCode.InsufficientSpace)), ct: ct).ConfigureAwait(false);
                 throw;
+            }
+
+            foreach (OfferFileEntry f in offer.Files)
+            {
+                PartResumePlan plan = staging[f.FileId].Mgr.PrepareStaging();
+                acceptEntries.Add(new AcceptFileEntry(f.FileId, plan.ResumeOffset, plan.PrefixSha256));
+                initialBytes += plan.ResumeOffset;
             }
 
             await WriteFrameAsync(ssl, FrameType.Accept, WirePayloadCodec.EncodeAccept(new AcceptPayload(offer.TransferId, acceptEntries)), ct: ct).ConfigureAwait(false);

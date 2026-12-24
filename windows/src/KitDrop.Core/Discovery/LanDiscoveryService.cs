@@ -262,30 +262,30 @@ public sealed class LanDiscoveryService : IAsyncDisposable
         _tickTask = Task.Run(() => PeriodicLoop(_cts.Token));
     }
 
-    public async Task SendProbeAsync(IPEndPoint? target = null, CancellationToken ct = default)
+    public async Task SendProbeAsync(IPEndPoint? unicastTarget = null, CancellationToken cancellationToken = default)
     {
         if (_udpClient is null) return;
         byte[] probe = BuildUdp(DiscoveryMessageType.Probe);
-        if (target is not null) { await _udpClient.SendAsync(probe, target, ct); return; }
-        await BroadcastAsync(probe, ct);
+        if (unicastTarget is not null) { await _udpClient.SendAsync(probe, unicastTarget, cancellationToken); return; }
+        await BroadcastAsync(probe, cancellationToken);
         if (_mdnsClient is not null && _enableMulticast)
         {
-            await TrySend(_mdnsClient, MdnsCodec.EncodePtrQuery(), new IPEndPoint(IPAddress.Parse(ProtocolConstants.MdnsIpv4Multicast), ProtocolConstants.MdnsPort), ct);
+            await TrySend(_mdnsClient, MdnsCodec.EncodePtrQuery(), new IPEndPoint(IPAddress.Parse(ProtocolConstants.MdnsIpv4Multicast), ProtocolConstants.MdnsPort), cancellationToken);
         }
     }
 
-    public async Task SendAnnounceAsync(IPEndPoint? target = null, CancellationToken ct = default)
+    public async Task SendAnnounceAsync(IPEndPoint? unicastTarget = null, CancellationToken cancellationToken = default)
     {
         if (_udpClient is null) return;
         byte[] ann = BuildUdp(DiscoveryMessageType.Announce);
-        if (target is not null) { await _udpClient.SendAsync(ann, target, ct); return; }
-        await BroadcastAsync(ann, ct);
+        if (unicastTarget is not null) { await _udpClient.SendAsync(ann, unicastTarget, cancellationToken); return; }
+        await BroadcastAsync(ann, cancellationToken);
         if (_mdnsClient is not null && _enableMulticast)
         {
             foreach (IPAddress ip in GetActiveLanIpv4Addresses())
             {
                 byte[] mdns = MdnsCodec.EncodeServiceAnnouncement(new MdnsAnnouncement(_identity.DeviceId, _identity.FingerprintHex, "windows", _identity.DisplayName, _transferPort, ip));
-                await TrySend(_mdnsClient, mdns, new IPEndPoint(IPAddress.Parse(ProtocolConstants.MdnsIpv4Multicast), ProtocolConstants.MdnsPort), ct);
+                await TrySend(_mdnsClient, mdns, new IPEndPoint(IPAddress.Parse(ProtocolConstants.MdnsIpv4Multicast), ProtocolConstants.MdnsPort), cancellationToken);
             }
         }
     }
@@ -359,39 +359,39 @@ public sealed class LanDiscoveryService : IAsyncDisposable
     private byte[] BuildUdp(DiscoveryMessageType type) =>
         DiscoveryCodec.Encode(new DiscoveryPacket(type, DiscoveryFlags.Default, _transferPort, _identity.DeviceId.ToByteArray(), _identity.SpkiSha256, PeerPlatform.Windows, _identity.DisplayName));
 
-    private async Task BroadcastAsync(byte[] payload, CancellationToken ct)
+    private async Task BroadcastAsync(byte[] payload, CancellationToken cancellationToken)
     {
         if (_udpClient is null) return;
         ushort port = _udpPort == 0 ? BoundUdpPort : _udpPort;
         if (_enableMulticast)
         {
-            await TrySend(_udpClient, payload, new IPEndPoint(IPAddress.Parse(ProtocolConstants.DiscoveryIpv4Multicast), port), ct);
+            await TrySend(_udpClient, payload, new IPEndPoint(IPAddress.Parse(ProtocolConstants.DiscoveryIpv4Multicast), port), cancellationToken);
             foreach (IPAddress bcast in GetSubnetDirectedBroadcasts())
             {
-                await TrySend(_udpClient, payload, new IPEndPoint(bcast, port), ct);
+                await TrySend(_udpClient, payload, new IPEndPoint(bcast, port), cancellationToken);
             }
-            await TrySend(_udpClient, payload, new IPEndPoint(IPAddress.Broadcast, port), ct);
+            await TrySend(_udpClient, payload, new IPEndPoint(IPAddress.Broadcast, port), cancellationToken);
         }
         else
         {
-            await TrySend(_udpClient, payload, new IPEndPoint(IPAddress.Loopback, port), ct);
+            await TrySend(_udpClient, payload, new IPEndPoint(IPAddress.Loopback, port), cancellationToken);
         }
     }
 
-    private async Task ReceiveLoop(UdpClient client, bool isMdns, CancellationToken ct)
+    private async Task ReceiveLoop(UdpClient client, bool isMdns, CancellationToken cancellationToken)
     {
-        while (!ct.IsCancellationRequested)
+        while (!cancellationToken.IsCancellationRequested)
         {
             try
             {
-                UdpReceiveResult res = await client.ReceiveAsync(ct);
+                UdpReceiveResult res = await client.ReceiveAsync(cancellationToken);
                 if (isMdns) { IngestMdnsDatagram(res.Buffer, res.RemoteEndPoint.Address); }
                 else
                 {
                     DiscoveryPacket p = DiscoveryCodec.Decode(res.Buffer);
                     if (new Guid(p.DeviceId) == _identity.DeviceId) continue;
                     IngestUdpDatagram(res.Buffer, res.RemoteEndPoint.Address);
-                    if (p.MessageType == DiscoveryMessageType.Probe) await SendAnnounceAsync(res.RemoteEndPoint, ct);
+                    if (p.MessageType == DiscoveryMessageType.Probe) await SendAnnounceAsync(res.RemoteEndPoint, cancellationToken);
                 }
             }
             catch (OperationCanceledException) { break; }
@@ -399,17 +399,17 @@ public sealed class LanDiscoveryService : IAsyncDisposable
         }
     }
 
-    private async Task PeriodicLoop(CancellationToken ct)
+    private async Task PeriodicLoop(CancellationToken cancellationToken)
     {
         try
         {
-            await SendAnnounceAsync(ct: ct);
-            await SendProbeAsync(ct: ct);
+            await SendAnnounceAsync(cancellationToken: cancellationToken);
+            await SendProbeAsync(cancellationToken: cancellationToken);
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
-            while (await timer.WaitForNextTickAsync(ct))
+            while (await timer.WaitForNextTickAsync(cancellationToken))
             {
                 PruneExpiredPeers(TimeSpan.FromSeconds(30));
-                await SendAnnounceAsync(ct: ct);
+                await SendAnnounceAsync(cancellationToken: cancellationToken);
             }
         }
         catch (OperationCanceledException) { }
@@ -433,7 +433,10 @@ public sealed class LanDiscoveryService : IAsyncDisposable
         }
     }
 
-    private static async Task TrySend(UdpClient c, byte[] d, IPEndPoint ep, CancellationToken ct) { try { await c.SendAsync(d, ep, ct); } catch (SocketException) { } }
+    private static async Task TrySend(UdpClient c, byte[] d, IPEndPoint ep, CancellationToken cancellationToken)
+    {
+        try { await c.SendAsync(d, ep, cancellationToken); } catch (SocketException) { }
+    }
 
     private static IReadOnlyList<IPAddress> GetActiveLanIpv4Addresses() =>
         NetworkInterface.GetAllNetworkInterfaces()

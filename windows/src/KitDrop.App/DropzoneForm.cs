@@ -1,6 +1,5 @@
 using System.Drawing;
 using KitDrop.Core.Discovery;
-using KitDrop.Core.Protocol;
 using KitDrop.Core.Security;
 using KitDrop.Core.UI;
 
@@ -48,7 +47,11 @@ public sealed class DropzoneForm : Form
         _tabTransfers.Click += (_, _) => SwitchView(1);
         _tabSettings.Click += (_, _) => SwitchView(2);
         navBar.Controls.AddRange(new Control[] { _tabDropzone, _tabTransfers, _tabSettings });
-        navBar.Paint += (_, e) => e.Graphics.DrawLine(new Pen(BorderHairline), 0, navBar.Height - 1, navBar.Width, navBar.Height - 1);
+        navBar.Paint += (_, e) =>
+        {
+            using var pen = new Pen(BorderHairline);
+            e.Graphics.DrawLine(pen, 0, navBar.Height - 1, navBar.Width, navBar.Height - 1);
+        };
 
         _statusLabel = new Label
         {
@@ -116,6 +119,11 @@ public sealed class DropzoneForm : Form
         _transferList.EndUpdate();
 
         _receiveDirBox.Text = _controller.ReceiveDirectory;
+        int targetPolicyIndex = (int)_controller.DefaultPolicy;
+        if (_policyCombo.SelectedIndex != targetPolicyIndex && targetPolicyIndex >= 0 && targetPolicyIndex < _policyCombo.Items.Count)
+        {
+            _policyCombo.SelectedIndex = targetPolicyIndex;
+        }
     }
 
     private Panel BuildDropzonePanel()
@@ -126,7 +134,7 @@ public sealed class DropzoneForm : Form
         var scanBtn = CreateFlatButton("Scan", 432, 9, 100, 28);
         scanBtn.Click += async (_, _) =>
         {
-            _statusLabel.Text = "Scanning LAN via mDNS and UDP 53318...";
+            _statusLabel.Text = "Scanning LAN via mDNS and UDP 53318";
             await _controller.ScanNetworkAsync();
             RefreshUi();
             _statusLabel.Text = $"Found {_cachedPeers.Count} peer(s)";
@@ -166,7 +174,7 @@ public sealed class DropzoneForm : Form
             }
         };
 
-        var browseBtn = CreateFlatButton("Browse Files...", 16, 266, 130, 30);
+        var browseBtn = CreateFlatButton("Browse Files", 16, 266, 130, 30);
         browseBtn.Click += async (_, _) =>
         {
             using var dlg = new OpenFileDialog { Multiselect = true, Title = "Select files to send via KitDrop" };
@@ -215,7 +223,7 @@ public sealed class DropzoneForm : Form
 
         var rxLbl = new Label { Left = 16, Top = 84, Width = 110, Text = "Save Folder", ForeColor = TextMuted };
         var rxBox = new TextBox { Name = "receiveDirBox", Left = 132, Top = 81, Width = 310, ReadOnly = true, BorderStyle = BorderStyle.FixedSingle, BackColor = CardSurface, Text = _controller.ReceiveDirectory };
-        var rxBtn = CreateFlatButton("Change...", 448, 80, 84, 25);
+        var rxBtn = CreateFlatButton("Change", 448, 80, 84, 25);
         rxBtn.Click += (_, _) =>
         {
             using var dlg = new FolderBrowserDialog { SelectedPath = _controller.ReceiveDirectory };
