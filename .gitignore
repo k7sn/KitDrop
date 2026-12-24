@@ -1,0 +1,69 @@
+# OS and editor metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+*.iml
+
+# Local secrets, keystores, and certificates
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.jks
+*.keystore
+
+# Transfer runtime artifacts
+*.part
+*.tmp
+
+# Android / Gradle / Kotlin
+.gradle/
+build/
+android/.gradle/
+android/build/
+android/*/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+captures/
+.cxx/
+.kotlin/
+
+# Windows / .NET 8+
+bin/
+obj/
+out/
+artifacts/
+TestResults/
+.vs/
+packages/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.nupkg
+*.snupkg
+project.lock.json
+project.fragment.lock.json
+
+# Python / Simulation tools
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Keep directory structure markers tracked
+!.gitkeep
